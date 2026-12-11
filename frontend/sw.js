@@ -1,10 +1,10 @@
 // Service Worker for All-to-Markdown PWA
-const CACHE_NAME = "all2md-cache-v1.9.0";
+const CACHE_NAME = "all2md-cache-v1.9.1";
 const STATIC_ASSETS = [
   "./",
   "./index.html",
   "./style.css",
-  "./app.js?v=1.9.0",
+  "./app.js?v=1.9.1",
   "./dompurify.min.js",
   "./manifest.json",
   "./icon-192.png",

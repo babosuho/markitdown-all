@@ -1,12 +1,15 @@
 // Frontend Application Logic
-const DEFAULT_CLOUD_API = "https://ksr.tail99f381.ts.net/markitdown";
-const PREVIOUS_CLOUD_API = "https://markitdown-all-production.up.railway.app";
+const DEFAULT_CLOUD_API = window.location.origin;
+const PREVIOUS_CLOUD_APIS = new Set([
+  "https://markitdown-all-production.up.railway.app",
+  "https://ksr.tail99f381.ts.net/markitdown",
+]);
 const localSite = ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname);
 let storedApi = localStorage.getItem("API_BASE_URL");
 const firstPublicVisit = !localSite && !localStorage.getItem("PUBLIC_CONVERTER_UPDATED");
 if (
   storedApi &&
-  (storedApi.replace(/\/+$/, "") === PREVIOUS_CLOUD_API ||
+  (PREVIOUS_CLOUD_APIS.has(storedApi.replace(/\/+$/, "")) ||
     (firstPublicVisit && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/?$/.test(storedApi)))
 ) {
   localStorage.removeItem("API_BASE_URL");
