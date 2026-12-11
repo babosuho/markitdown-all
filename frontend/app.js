@@ -1,15 +1,19 @@
 // Frontend Application Logic
-const DEFAULT_CLOUD_API = "https://markitdown-all-production.up.railway.app";
+const DEFAULT_CLOUD_API = "https://ksr.tail99f381.ts.net/markitdown";
+const PREVIOUS_CLOUD_API = "https://markitdown-all-production.up.railway.app";
+const localSite = ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname);
 let storedApi = localStorage.getItem("API_BASE_URL");
-if (storedApi && storedApi.includes("localhost") && !window.location.origin.includes("localhost")) {
+const firstPublicVisit = !localSite && !localStorage.getItem("PUBLIC_CONVERTER_UPDATED");
+if (
+  storedApi &&
+  (storedApi.replace(/\/+$/, "") === PREVIOUS_CLOUD_API ||
+    (firstPublicVisit && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/?$/.test(storedApi)))
+) {
   localStorage.removeItem("API_BASE_URL");
   storedApi = null;
 }
-let API_BASE = storedApi || (
-  window.location.origin.includes("localhost") || window.location.origin.includes("127.0.0.1")
-    ? window.location.origin
-    : DEFAULT_CLOUD_API
-);
+if (!localSite) localStorage.setItem("PUBLIC_CONVERTER_UPDATED", "true");
+let API_BASE = storedApi || (localSite ? window.location.origin : DEFAULT_CLOUD_API);
 
 let convertedItems = [];
 let currentPreviewIndex = null;
@@ -119,7 +123,7 @@ function updateVisionUI() {
       apiKeyServerNotice.innerHTML = "✅ <b>서버에 Gemini API Key 탑재 완료!</b> 별도 키 입력 없이 모든 기기에서 비전 AI를 바로 사용하실 수 있습니다. (개인 키를 입력하면 개인 키가 우선 적용됩니다)";
     } else {
       apiKeyServerNotice.className = "p-2.5 rounded-lg bg-slate-950 border border-slate-800 text-[11px] text-slate-400";
-      apiKeyServerNotice.innerHTML = "💡 <b>키 등록 안내:</b> 여기에 입력한 키는 현재 브라우저에 안전하게 보관됩니다. (또는 Railway 대시보드 Variables에 <code>GEMINI_API_KEY</code>를 등록하시면 모든 기기에서 자동 적용됩니다)";
+      apiKeyServerNotice.innerHTML = "💡 <b>키 등록 안내:</b> 여기에 입력한 키는 현재 브라우저에 안전하게 보관됩니다. 변환할 파일에서 Vision AI를 켠 경우 이 키가 사용됩니다.";
     }
   }
 }
@@ -1157,7 +1161,7 @@ async function checkHealth() {
     }
   } catch (err) {
     clearTimeout(timeoutId);
-    backendStatus.innerHTML = `<span class="text-rose-400">●</span> 백엔드 연결 실패 (${API_BASE})`;
+    backendStatus.innerHTML = `<span class="text-rose-400">●</span> 백엔드 연결 실패 (${escapeHtml(API_BASE)})`;
   }
 }
 checkHealth();
@@ -1486,7 +1490,11 @@ function previewFile(index) {
   modalFilename.textContent = `${item.filename} (${item.char_count.toLocaleString()}자)`;
   modalRawView.textContent = item.markdown;
   
-  modalRenderedView.innerHTML = marked.parse(item.markdown);
+  if (window.DOMPurify && window.marked) {
+    modalRenderedView.innerHTML = window.DOMPurify.sanitize(window.marked.parse(item.markdown));
+  } else {
+    modalRenderedView.textContent = item.markdown;
+  }
 
   setPreviewTab("rendered");
   previewModal.classList.remove("hidden");

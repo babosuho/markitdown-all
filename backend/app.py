@@ -10,6 +10,7 @@ import os
 import ssl
 import urllib.request
 import zipfile
+from urllib.parse import urlsplit
 from typing import List, Optional
 from concurrent.futures import ThreadPoolExecutor
 
@@ -18,8 +19,14 @@ from fastapi import FastAPI, UploadFile, File, Form, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from markitdown import StreamInfo
 
 from backend.parsers.smart_router import SmartRouter, ConversionResult
+from backend.parsers.threads_reader import is_threads_url, threads_to_markdown
+from backend.parsers.web import fetch_public_page
+from backend.public_guard import GoogleScriptRedirect, PublicConversionGuard, validate_document_archive
+
+PUBLIC_MODE = os.environ.get("MARKITDOWN_PUBLIC") == "1"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("app")
@@ -30,13 +37,14 @@ app = FastAPI(
     version="1.1.0"
 )
 
-# Enable CORS for Cloudflare Pages and local frontend
+if PUBLIC_MODE:
+    app.add_middleware(PublicConversionGuard)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=["https://markitdown-all.pages.dev"] if PUBLIC_MODE else ["*"],
+    allow_origin_regex=r"https://[a-z0-9-]+\.markitdown-all\.pages\.dev" if PUBLIC_MODE else None,
+    allow_methods=["GET", "POST"] if PUBLIC_MODE else ["*"],
+    allow_headers=["Content-Type", "X-Gemini-API-Key"] if PUBLIC_MODE else ["*"],
 )
 
 router = SmartRouter()
@@ -44,7 +52,9 @@ thread_pool = ThreadPoolExecutor(max_workers=4)
 
 
 def get_default_api_key() -> str:
-    """Retrieve Gemini API key from environment, checking case variations and stripping quotes."""
+    """Retrieve the default key in local mode only."""
+    if PUBLIC_MODE:
+        return ""
     try:
         from dotenv import load_dotenv
         load_dotenv()
@@ -66,12 +76,17 @@ def _process_single_file(
     use_vision: bool = False,
     api_key: Optional[str] = None,
 ) -> ConversionResult:
+    if PUBLIC_MODE:
+        try:
+            validate_document_archive(file_bytes)
+        except (ValueError, zipfile.BadZipFile) as exc:
+            return ConversionResult(filename, "", 0, 0, "Upload validation", False, str(exc))
     return router.convert_file(
         source=file_bytes,
         filename=filename,
         enable_frontmatter=enable_frontmatter,
         frontmatter_tags=tags,
-        use_vision=use_vision,
+        use_vision=use_vision and (not PUBLIC_MODE or bool(api_key)),
         gemini_api_key=api_key or get_default_api_key(),
     )
 
@@ -225,7 +240,16 @@ def upload_to_gdrive(req: GDriveUploadRequest):
     Proxy upload to Google Apps Script webhook to bypass browser CORS redirects.
     Supports subfolder organization for batch-converted documents.
     """
-    if not req.webhook_url.startswith("https://script.google.com/"):
+    try:
+        endpoint = urlsplit(req.webhook_url)
+        valid = (
+            endpoint.scheme == "https" and endpoint.hostname == "script.google.com"
+            and endpoint.port is None and endpoint.username is None
+            and endpoint.path.startswith("/macros/") and endpoint.path.endswith("/exec")
+        )
+    except ValueError:
+        valid = False
+    if not valid:
         raise HTTPException(status_code=400, detail="올바른 Google Apps Script URL이 아닙니다.")
 
     payload = {"filename": req.filename, "markdown": req.markdown}
@@ -240,8 +264,9 @@ def upload_to_gdrive(req: GDriveUploadRequest):
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req_obj, timeout=30) as response:
-            res_body = response.read().decode("utf-8")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), GoogleScriptRedirect())
+        with opener.open(req_obj, timeout=15) as response:
+            res_body = response.read(65536).decode("utf-8")
             try:
                 parsed = json.loads(res_body)
                 if parsed.get("status") == "error":
@@ -271,14 +296,25 @@ def _convert_single_url(target_url: str, enable_frontmatter: bool = True, tags: 
     if not target_url.startswith("http://") and not target_url.startswith("https://"):
         target_url = "https://" + target_url
 
-    parsed_url = urlparse(target_url)
-    domain = parsed_url.netloc or "webpage"
-
+    domain = "webpage"
+    parser_name = "MarkItDown Web Reader"
     try:
-        # Use MarkItDown convert_url
-        result = router.markitdown_parser.md_engine.convert_url(target_url)
-        raw_markdown = result.text_content or ""
-        page_title = getattr(result, "title", None) or domain
+        parsed_url = urlparse(target_url)
+        domain = parsed_url.hostname or domain
+        if is_threads_url(target_url):
+            parser_name = "Threads"
+            page_title, raw_markdown = threads_to_markdown(target_url)
+        else:
+            engine = router.markitdown_parser.md_engine
+            if PUBLIC_MODE:
+                page = fetch_public_page(target_url)
+                filename = os.path.basename(urlsplit(page.url).path) or None
+                info = StreamInfo(filename=filename, mimetype=page.content_type.split(";", 1)[0] or None)
+                result = engine.convert_stream(io.BytesIO(page.content), stream_info=info)
+            else:
+                result = engine.convert_url(target_url)
+            raw_markdown = result.text_content or ""
+            page_title = getattr(result, "title", None) or domain
 
         if not page_title or page_title.strip() == "":
             path_slug = parsed_url.path.strip("/").replace("/", "_")
@@ -296,12 +332,14 @@ def _convert_single_url(target_url: str, enable_frontmatter: bool = True, tags: 
 
         # Clean markdown & add Obsidian YAML frontmatter
         cleaned_body = MarkdownCleaner.clean(raw_markdown)
+        if not cleaned_body.strip():
+            raise ValueError("웹페이지 본문을 가져오지 못했습니다. 원문 텍스트를 파일로 저장한 뒤 파일 변환을 사용해 주세요.")
         if enable_frontmatter:
             cleaned = MarkdownCleaner.add_frontmatter(
                 cleaned_body,
                 filename=md_filename,
                 tags=parsed_tags,
-                extra_meta={"source_url": target_url, "parser": "Firecrawl Web Reader (MarkItDown)"},
+                extra_meta={"source_url": target_url, "parser": parser_name},
             )
         else:
             cleaned = cleaned_body
@@ -315,7 +353,7 @@ def _convert_single_url(target_url: str, enable_frontmatter: bool = True, tags: 
             "markdown": cleaned,
             "char_count": char_count,
             "line_count": line_count,
-            "parser_used": "Firecrawl Web Reader (MarkItDown)",
+            "parser_used": parser_name,
             "success": True,
             "error": None,
             "source_url": target_url,
@@ -327,9 +365,9 @@ def _convert_single_url(target_url: str, enable_frontmatter: bool = True, tags: 
             "markdown": "",
             "char_count": 0,
             "line_count": 0,
-            "parser_used": "Firecrawl Web Reader",
+            "parser_used": parser_name,
             "success": False,
-            "error": f"웹페이지 변환 실패: {str(e)}",
+            "error": str(e) if isinstance(e, ValueError) else "웹페이지 본문을 변환하지 못했습니다.",
             "source_url": target_url,
         }
 
@@ -373,8 +411,13 @@ def _discover_internal_pages(root_url: str, max_pages: int = 50) -> list:
         visited_pages_count += 1
 
         try:
-            resp = requests.get(current_url, headers=headers, verify=False, timeout=8)
-            soup = BeautifulSoup(resp.content, "html.parser")
+            if PUBLIC_MODE:
+                public_page = fetch_public_page(current_url)
+                page_content = public_page.content
+                current_url = public_page.url
+            else:
+                page_content = requests.get(current_url, headers=headers, verify=False, timeout=8).content
+            soup = BeautifulSoup(page_content, "html.parser")
 
             if visited_pages_count == 1:
                 root_title = ""
@@ -422,7 +465,7 @@ def _discover_internal_pages(root_url: str, max_pages: int = 50) -> list:
                     if len(discovered) >= max_pages:
                         break
         except Exception as e:
-            logger.warning(f"Error discovering subpages from {current_url}: {e}")
+            logger.warning("Error discovering subpages: %s", type(e).__name__)
             continue
 
     if not discovered:
@@ -516,7 +559,8 @@ def convert_url_to_markdown(req: UrlConvertRequest):
         url = "https://" + url
 
     target_urls = [url]
-    if req.crawl_subpages:
+    crawl_subpages = req.crawl_subpages and not is_threads_url(url)
+    if crawl_subpages:
         target_urls = _crawl_internal_urls(url, max_pages=min(max(1, req.max_pages), 20))
 
     results = []
@@ -526,7 +570,7 @@ def convert_url_to_markdown(req: UrlConvertRequest):
 
     success_count = sum(1 for r in results if r.get("success"))
 
-    if not req.crawl_subpages and len(results) == 1:
+    if not crawl_subpages and len(results) == 1:
         single = dict(results[0])
         single["total"] = 1
         single["results"] = results
