@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import re
 from threading import BoundedSemaphore
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 
 _HOSTS = {"www.threads.com", "threads.com", "www.threads.net", "threads.net"}
@@ -32,14 +32,16 @@ cardSelector => Array.from(document.querySelectorAll(cardSelector)).slice(0, 100
     if (!post) return null;
     const spans = Array.from(card.querySelectorAll('span[dir="auto"]')).filter(owns).map(node => ({
         text: (node.innerText || '').trim(),
-        inLink: Boolean(node.closest('a'))
+        inLink: Boolean(node.closest('a')),
+        node,
     }));
     const isAuthor = span => ['작성자', 'Author', 'Autore', 'Autor'].includes(span.text);
     const authorReply = spans.slice(1, 5).some(isAuthor);
     let start = 2;
     while (start < spans.length && (isAuthor(spans[start]) || spans[start].text === '·')) start++;
     const body = [];
-    for (const {text, inLink} of spans.slice(start)) {
+    const links = [];
+    for (const {text, inLink, node} of spans.slice(start)) {
         if (!text) continue;
         if (/^[0-9,.\s]+$/.test(text)) {
             if (body.length) break;
@@ -47,9 +49,16 @@ cardSelector => Array.from(document.querySelectorAll(cardSelector)).slice(0, 100
         }
         if (inLink && body.length) continue;
         if (['더 보기', 'See more', '답글', 'Reply'].includes(text)) continue;
-        if (!body.includes(text)) body.push(text);
+        if (body.includes(text)) continue;
+        body.push(text);
+        const parentAnchor = node.closest('a[href]');
+        const anchors = parentAnchor ? [parentAnchor] : [...node.querySelectorAll('a[href]')];
+        for (const anchor of anchors.filter(owns)) {
+            const label = (anchor.innerText || '').trim();
+            if (label && text.includes(label)) links.push({label, href: anchor.href});
+        }
     }
-    return {...post, authorReply, text: body.join('\n').slice(0, 20000)};
+    return {...post, authorReply, text: body.join('\n').slice(0, 20000), links: links.slice(0, 40)};
 }).filter(Boolean)
 """
 
@@ -140,6 +149,50 @@ def _body_text(text: str) -> str:
     return re.sub(r"\s*\n\d{1,3}\n/\n\d{1,3}(?=\n|$)", "", text).strip()
 
 
+def _link_destination(href: str) -> str | None:
+    try:
+        parsed = urlsplit(href)
+        if parsed.scheme == "https" and parsed.hostname in {"l.threads.com", "l.threads.net"}:
+            href = parse_qs(parsed.query, max_num_fields=20).get("u", [""])[0]
+            parsed = urlsplit(href)
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or len(href) > 4096
+            or any(char.isspace() for char in href)
+        ):
+            return None
+        return quote(href, safe=":/?#[]@!$&'()*+,;=%-._~")
+    except ValueError:
+        return None
+
+
+def _body_markdown(text: str, links: list[dict]) -> str:
+    escaped = html.escape(text, quote=False)
+    replacements = {}
+    for link in links:
+        label = link["label"]
+        # A repeated label may also appear as plain text in the post.
+        if text.count(label) != 1:
+            continue
+        destination = _link_destination(link["href"])
+        if not destination:
+            continue
+        escaped_label = html.escape(label, quote=False)
+        host = urlsplit(destination).hostname.removeprefix("www.")
+        visible = label.removeprefix("https://").removeprefix("http://").removeprefix("www.")
+        if visible.startswith(host + "/"):
+            replacements[escaped_label] = f"<{destination}>"
+        else:
+            link_text = re.sub(r"([\\[\]])", r"\\\1", escaped_label)
+            replacements[escaped_label] = f"[{link_text}](<{destination}>)"
+    if not replacements:
+        return escaped
+    pattern = "|".join(re.escape(label) for label in sorted(replacements, key=len, reverse=True))
+    return re.sub(pattern, lambda match: replacements[match.group()], escaped)
+
+
 def _author_posts(post_url: str, cards: list[dict]) -> list[tuple[str, str]]:
     identity = _POST.fullmatch(urlsplit(post_url).path)
     if not identity:
@@ -163,7 +216,8 @@ def _author_posts(post_url: str, cards: list[dict]) -> list[tuple[str, str]]:
         total += len(text)
         if len(parts) >= _MAX_POSTS + 1 or total > _MAX_CHARS:
             break
-        parts.append((f"https://www.threads.com/@{author}/post/{post_id}", text))
+        markdown = _body_markdown(text, card.get("links", []))
+        parts.append((f"https://www.threads.com/@{author}/post/{post_id}", markdown))
         seen.add(post_id)
     if not parts:
         raise ValueError("Threads 원글 본문을 가져오지 못했습니다. 공개 게시물인지 확인해 주세요.")
@@ -180,5 +234,5 @@ def threads_to_markdown(url: str) -> tuple[str, str]:
     ]
     for index, (source, text) in enumerate(entries):
         heading = "원글" if not index else f"작성자 이어쓰기 {index}"
-        sections.append(f"## {heading}\n\n[Threads에서 보기]({source})\n\n{html.escape(text, quote=False)}")
+        sections.append(f"## {heading}\n\n[Threads에서 보기]({source})\n\n{text}")
     return f"Threads {author}", "\n\n".join(sections) + "\n"
